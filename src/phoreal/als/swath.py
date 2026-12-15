@@ -559,6 +559,77 @@ def _bilinear_raster(a, transform, x, y):
     return out
 
 
+def grid_track(df, utm_epsg):
+    """Track vertices for along/cross-track grids: (line, x, y, at), at strictly increasing."""
+    line, x, y, at = prepare_icesat2_track(df, utm_epsg, resolution_m=50)
+    order = np.argsort(at)
+    x, y, at = x[order], y[order], at[order]
+    keep = np.concatenate([[True], np.diff(at) > 0])
+    return line, x[keep], y[keep], at[keep]
+
+
+def track_nodes_xy(track_xyat, a_nodes, xt_nodes):
+    """
+    Map grid nodes (a_nodes x xt_nodes) to UTM X, Y: along the track vertices,
+    then xt along the local left normal. ``a_nodes`` must lie within the
+    vertex along-track range. Returns two (len(a_nodes), len(xt_nodes)) arrays.
+    """
+    x, y, at = track_xyat
+    bx = np.interp(a_nodes, at, x); by = np.interp(a_nodes, at, y)
+    k = np.clip(np.searchsorted(at, a_nodes, side='right') - 1, 0, len(at) - 2)
+    tx, ty = x[k + 1] - x[k], y[k + 1] - y[k]
+    tn = np.hypot(tx, ty); tx, ty = tx / tn, ty / tn
+    nx, ny = -ty, tx                       # left normal
+    X = bx[:, None] + np.asarray(xt_nodes)[None, :] * nx[:, None]
+    Y = by[:, None] + np.asarray(xt_nodes)[None, :] * ny[:, None]
+    return X, Y
+
+
+def create_sampled_grids(beams, utm_epsg, sampler, resolution, crosstrack_limit, at_pad=0.0):
+    """
+    Along/cross-track surface grids from any point sampler, one per beam, in the
+    same frame as ``create_dtm_grids``.
+
+    sampler(X, Y) -> z  takes flat UTM arrays and returns heights (NaN = no data);
+        it is called once for all beams together.
+    resolution: one step for both axes or (at_step, xt_step). Photons all sit
+        at xt = 0, so the cost is piecewise linear in xt between nodes and the
+        optimum snaps to them: keep xt_step small (~1 m) even for a coarse DEM.
+    The grid spans each beam's photon along-track range +- ``at_pad``.
+
+    Returns {gt: RegularGridInterpolator over (at, xt), linear, NaN outside}.
+    """
+    from scipy.interpolate import RegularGridInterpolator
+    at_step, xt_step = (resolution, resolution) if np.isscalar(resolution) else resolution
+    xt_nodes = np.arange(-np.floor(crosstrack_limit / xt_step),
+                         np.floor(crosstrack_limit / xt_step) + 1) * xt_step
+    parts, XY = {}, []
+    for gt, df in beams.items():
+        line, x, y, at = grid_track(df, utm_epsg)
+        if len(at) < 2:
+            continue
+        lo = max(df['alongtrack'].min() - at_pad, at[0])
+        hi = min(df['alongtrack'].max() + at_pad, at[-1])
+        a_nodes = np.arange(np.floor(lo / at_step), np.ceil(hi / at_step) + 1) * at_step
+        a_nodes = a_nodes[(a_nodes >= at[0]) & (a_nodes <= at[-1])]
+        if len(a_nodes) < 2:
+            continue
+        X, Y = track_nodes_xy((x, y, at), a_nodes, xt_nodes)
+        parts[gt] = (a_nodes, X.shape)
+        XY.append((X.ravel(), Y.ravel()))
+    if not parts:
+        return {}
+    z = sampler(np.concatenate([a for a, _ in XY]), np.concatenate([b for _, b in XY]))
+    out, i = {}, 0
+    for gt, (a_nodes, shape) in parts.items():
+        n = shape[0] * shape[1]
+        G = np.asarray(z[i:i + n], dtype=np.float64).reshape(shape)
+        i += n
+        out[gt] = RegularGridInterpolator((a_nodes, xt_nodes), G, method='linear',
+                                          bounds_error=False, fill_value=np.nan)
+    return out
+
+
 def create_dtm_grids(extent_gdf, beams, dtm_dir, utm_epsg, crosstrack_limit=CROSSTRACK_LIMIT,
                      resolution=1.0, is2_buffer=ICESAT2BUFFER, bbox_buffer=BBOX_BUFFER):
     """
@@ -584,12 +655,8 @@ def create_dtm_grids(extent_gdf, beams, dtm_dir, utm_epsg, crosstrack_limit=CROS
     tracks, spans = {}, {}
     sel = np.zeros(len(extent_utm), dtype=bool)
     for gt, df in beams.items():
-        line, x, y, at = prepare_icesat2_track(df, utm_epsg, resolution_m=50)
-        order = np.argsort(at)
-        x, y, at = x[order], y[order], at[order]
-        keep = np.concatenate([[True], np.diff(at) > 0])
-        tracks[gt] = (line, x[keep], y[keep], at[keep])
-        sel |= extent_utm.intersects(line.buffer(is2_buffer)).to_numpy()
+        tracks[gt] = grid_track(df, utm_epsg)
+        sel |= extent_utm.intersects(tracks[gt][0].buffer(is2_buffer)).to_numpy()
     tiles = extent_utm[sel]
 
     # along-track range of each beam on each tile (from track vertices)
@@ -635,13 +702,7 @@ def create_dtm_grids(extent_gdf, beams, dtm_dir, utm_epsg, crosstrack_limit=CROS
             a_nodes = a_nodes[(a_nodes >= at[0]) & (a_nodes <= at[-1])]
             if len(a_nodes) == 0:
                 continue
-            bx = np.interp(a_nodes, at, x); by = np.interp(a_nodes, at, y)
-            k = np.clip(np.searchsorted(at, a_nodes, side='right') - 1, 0, len(at) - 2)
-            tx, ty = x[k + 1] - x[k], y[k + 1] - y[k]
-            tn = np.hypot(tx, ty); tx, ty = tx / tn, ty / tn
-            nx, ny = -ty, tx                       # left normal
-            X = bx[:, None] + xt_nodes[None, :] * nx[:, None]
-            Y = by[:, None] + xt_nodes[None, :] * ny[:, None]
+            X, Y = track_nodes_xy((x, y, at), a_nodes, xt_nodes)
             vals = _bilinear_raster(arr, transform, X.ravel(), Y.ravel()).reshape(X.shape)
             rows = np.round((a_nodes - a0) / resolution).astype(np.int64)
             block = G[rows]
