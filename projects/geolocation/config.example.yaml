@@ -46,3 +46,18 @@ pilot:
   aois:                                   # name: [west, south, east, north]
     podhale_82755: [19.969, 49.437, 20.125, 49.542]
     nowy_sacz_82919: [20.625, 49.542, 20.781, 49.667]
+
+# --- FABDEM experiment (fabdem_offsets.py) ---
+fabdem:
+  tile_dir: "/path/to/fabdem/tiles"     # N52E020_FABDEM_V1-2.tif ... (1 x 1 deg)
+  grid_at_step_m: 10.0                  # along-track node spacing of the sampled grid
+  grid_xt_step_m: 1.0                   # cross-track (keep ~1 m: photons sit at xt = 0)
+  search_m: 10.0                        # +- search box (m)
+  max_photons_matched: 20000            # per beam per window (as the ALS refit)
+  max_photons_sweep: 100000
+  sweep_km: [2, 5, 10, 20, 50, 100, 200, "all"]
+  n_granules: 10
+  max_photons_full: 100000              # stage 3 (whole granules), per beam per window
+  steep_deg: 10.0                       # stage 3 filter: FABDEM slope at the photon
+  open_canopy_frac: 0.05                # stage 3 filter: ATL08 canopy share per 100 m
+# atl03_full_subdir: "atl03/full"       # whole ATL03 granules (stage 3), under granule_dir
